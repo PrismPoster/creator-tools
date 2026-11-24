@@ -1,5 +1,7 @@
 # creator-tools
 
+[![PrismPoster/creator-tools MCP server](https://glama.ai/mcp/servers/PrismPoster/creator-tools/badges/score.svg)](https://glama.ai/mcp/servers/PrismPoster/creator-tools)
+
 Zero-dependency TypeScript utilities for video and social creators: aspect-ratio
 maths, tap tempo, subtitle parsing and conversion, platform frame sizes with
 **sourced** safe areas, encoding calculators, colour-palette extraction, GIF
