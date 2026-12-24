@@ -191,6 +191,22 @@ export function toDropFrame(frames: number, fps: number): string | null {
   return `${p(Math.floor(minutes / 60))}:${p(minutes % 60)}:${p(s)};${p(f)}`;
 }
 
+/**
+ * Parse drop-frame timecode, `HH:MM:SS;FF`, at 29.97 or 59.94 into its real
+ * frame count. Returns null for a label drop-frame counting skips (`00:01:00;00`)
+ * and for rates where drop-frame is undefined.
+ */
+export function parseDropFrame(timecode: string, fps: number): number | null {
+  const nominal = Math.round(fps);
+  if (nominal !== 30 && nominal !== 60) return null;
+  const labelled = parseTimecode(timecode, fps);
+  if (labelled === null) return null;
+  const dropPerMinute = nominal === 30 ? 2 : 4;
+  const minutes = Math.floor(labelled / (nominal * 60));
+  if (minutes % 10 !== 0 && labelled % (nominal * 60) < dropPerMinute) return null;
+  return labelled - dropPerMinute * (minutes - Math.floor(minutes / 10));
+}
+
 /** Parse `HH:MM:SS:FF` or `HH:MM:SS;FF` back to a non-drop frame count. */
 export function parseTimecode(timecode: string, fps: number): number | null {
   const match = /^(\d{1,2}):(\d{2}):(\d{2})[:;](\d{2})$/.exec(timecode.trim());
@@ -198,7 +214,7 @@ export function parseTimecode(timecode: string, fps: number): number | null {
   const nominal = Math.round(fps);
   const [, h, m, s, f] = match;
   const frames = Number(f);
-  if (frames >= nominal) return null;
+  if (frames >= nominal || Number(m) > 59 || Number(s) > 59) return null;
   return (
     ((Number(h) * 60 + Number(m)) * 60 + Number(s)) * nominal + frames
   );

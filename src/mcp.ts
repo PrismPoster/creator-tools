@@ -28,7 +28,12 @@ import {
   fileSizeBytes,
   formatBytesBinary,
   formatBytesDecimal,
+  framesToSeconds,
+  parseDropFrame,
+  parseTimecode,
   targetBitrateKbps,
+  toDropFrame,
+  toTimecode,
 } from './encoding.js';
 import {
   frameSize,
@@ -106,6 +111,22 @@ const READ_ONLY = {
 const PLACEMENT_IDS = PLACEMENTS.map((p) => p.id);
 const PLATFORM_IDS = [...new Set(PLACEMENTS.map((p) => p.platform))];
 const SUBTITLE_FORMATS = ['srt', 'vtt', 'ass'] as const;
+/** Exact frame rates: 23.976, 29.97 and 59.94 are 1000/1001 of a whole rate. */
+const FRAME_RATES: Readonly<Record<string, number>> = {
+  '23.976': 24000 / 1001,
+  '24': 24,
+  '25': 25,
+  '29.97': 30000 / 1001,
+  '30': 30,
+  '50': 50,
+  '59.94': 60000 / 1001,
+  '60': 60,
+};
+const FRAME_RATE_IDS = ['23.976', '24', '25', '29.97', '30', '50', '59.94', '60'] as const;
+const DROP_FRAME_RATES: readonly string[] = ['29.97', '59.94'];
+/** Past a thousand hours a number is a mistake, not a programme. */
+const MAX_FRAMES = 216_000_000;
+const MAX_SECONDS = 3_600_000;
 const SAFE_AREA_KINDS = ['published', 'unpublished', 'noOverlay', 'region'] as const;
 
 const sizeSchema = {
@@ -525,6 +546,42 @@ export const MCP_TOOLS = [
       required: ['estimate', 'bpm', 'quarterNoteMs', 'barMs4_4', 'referenceToolUrl'],
     },
   },
+  {
+    name: 'calculate_timecode',
+    title: 'Convert and add timecodes',
+    description:
+      'Exact video timecode arithmetic: convert between HH:MM:SS:FF timecode, frame count and real seconds at a frame rate, and add or subtract a second timecode (total running time, the length between an in and an out point). 23.976, 29.97 and 59.94 are computed as the exact 1000/1001 rates, with true drop-frame counting at 29.97 and 59.94. Use it instead of working frames out by hand: treating 29.97 as 30 is wrong by 3.6 seconds an hour. Pass exactly one of timecode, frames or seconds. Errors on a timecode that does not exist, such as frame 30 at 29.97 or a label drop-frame counting skips.',
+    annotations: { title: 'Convert and add timecodes', ...READ_ONLY },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        frameRate: { type: 'string', enum: FRAME_RATE_IDS, description: 'Frame rate of the timeline or footage.' },
+        timecode: { type: 'string', description: 'Timecode to read, HH:MM:SS:FF, e.g. 01:00:10:12.' },
+        frames: { type: 'integer', minimum: 0, maximum: MAX_FRAMES, description: 'Frame count to convert, starting from 0.' },
+        seconds: { type: 'number', minimum: 0, maximum: MAX_SECONDS, description: 'Real duration in seconds to convert.' },
+        dropFrame: { type: 'boolean', default: false, description: 'Read and write drop-frame timecode. 29.97 and 59.94 only. Default false.' },
+        add: { type: 'string', description: 'A second timecode to add, HH:MM:SS:FF. Use add or subtract, not both.' },
+        subtract: { type: 'string', description: 'A second timecode to subtract, HH:MM:SS:FF. An out point minus its in point gives the length.' },
+      },
+      required: ['frameRate'],
+      additionalProperties: false,
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        frameRate: { type: 'string' },
+        exactFramesPerSecond: { type: 'number' },
+        dropFrame: { type: 'boolean' },
+        timecode: { type: 'string', description: 'The result. Drop-frame timecode is written with a semicolon before the frames.' },
+        frames: { type: 'integer' },
+        seconds: { type: 'number' },
+        nonDropTimecode: { type: 'string' },
+        dropFrameTimecode: { ...nullableString, description: 'Null where the rate has no drop-frame form.' },
+        referenceToolUrl: { type: 'string' },
+      },
+      required: ['frameRate', 'exactFramesPerSecond', 'dropFrame', 'timecode', 'frames', 'seconds', 'nonDropTimecode', 'dropFrameTimecode', 'referenceToolUrl'],
+    },
+  },
 ] as const;
 
 /** A caller mistake the agent can fix; surfaced as an MCP tool error, not a protocol error. */
@@ -587,6 +644,31 @@ function requireSize(width: number, height: number, label: string): Size {
     );
   }
   return size;
+}
+
+function readTimecode(value: unknown, key: string, rate: string, dropFrame: boolean): number {
+  const fps = FRAME_RATES[rate] as number;
+  const text = typeof value === 'string' ? value : '';
+  const labelled = parseTimecode(text, fps);
+  if (labelled === null) {
+    throw new ToolInputError(
+      `${key} "${String(value).slice(0, 40)}" must look like HH:MM:SS:FF, with minutes and seconds up to 59 and frames up to ${Math.round(fps) - 1} at ${rate} fps.`,
+    );
+  }
+  if (!dropFrame) return labelled;
+  const frames = parseDropFrame(text, fps);
+  if (frames === null) {
+    throw new ToolInputError(`${key} "${text}" names a frame number that drop-frame counting skips at the top of that minute.`);
+  }
+  return frames;
+}
+
+function numberUpTo(args: Record<string, unknown>, key: string, max: number, whole: boolean): number {
+  const value = requiredNumber(args, key);
+  if (value < 0 || value > max || (whole && !Number.isInteger(value))) {
+    throw new ToolInputError(`${key} must be a ${whole ? 'whole ' : ''}number from 0 to ${max}.`);
+  }
+  return value;
 }
 
 function runTool(name: string, args: Record<string, unknown>): Record<string, unknown> {
@@ -809,6 +891,40 @@ function runTool(name: string, args: Record<string, unknown>): Record<string, un
         quarterNoteMs,
         barMs4_4: bar,
         referenceToolUrl: 'https://www.prismposter.com/tools/bpm-tapper',
+      };
+    }
+
+    case 'calculate_timecode': {
+      const rate = String(args.frameRate ?? '');
+      const fps = Object.hasOwn(FRAME_RATES, rate) ? FRAME_RATES[rate] : undefined;
+      if (fps === undefined) throw new ToolInputError(`frameRate must be one of ${FRAME_RATE_IDS.join(', ')}.`);
+      const hasDropFrame = DROP_FRAME_RATES.includes(rate);
+      const dropFrame = args.dropFrame === true;
+      if (dropFrame && !hasDropFrame) throw new ToolInputError(`dropFrame works at 29.97 and 59.94 fps only, not ${rate}.`);
+      if (['timecode', 'frames', 'seconds'].filter((key) => args[key] !== undefined).length !== 1) {
+        throw new ToolInputError('Pass exactly one of timecode, frames or seconds.');
+      }
+      if (args.add !== undefined && args.subtract !== undefined) throw new ToolInputError('Pass add or subtract, not both.');
+      let frames: number;
+      if (args.timecode !== undefined) frames = readTimecode(args.timecode, 'timecode', rate, dropFrame);
+      else if (args.frames !== undefined) frames = numberUpTo(args, 'frames', MAX_FRAMES, true);
+      else frames = Math.round(numberUpTo(args, 'seconds', MAX_SECONDS, false) * fps);
+      if (args.add !== undefined) frames += readTimecode(args.add, 'add', rate, dropFrame);
+      if (args.subtract !== undefined) frames -= readTimecode(args.subtract, 'subtract', rate, dropFrame);
+      // Subtracting a later timecode gives a negative length, written with a minus sign.
+      const sign = frames < 0 ? '-' : '';
+      const nonDrop = `${sign}${toTimecode(Math.abs(frames), fps)}`;
+      const drop = hasDropFrame ? `${sign}${toDropFrame(Math.abs(frames), fps)}` : null;
+      return {
+        frameRate: rate,
+        exactFramesPerSecond: fps,
+        dropFrame,
+        timecode: dropFrame ? (drop as string) : nonDrop,
+        frames,
+        seconds: Math.sign(frames) * (framesToSeconds(Math.abs(frames), fps) as number),
+        nonDropTimecode: nonDrop,
+        dropFrameTimecode: drop,
+        referenceToolUrl: 'https://www.prismposter.com/tools/video-calculator',
       };
     }
 

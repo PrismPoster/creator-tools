@@ -134,7 +134,7 @@ describe('2026-07-28 requests (version in _meta, no initialize)', () => {
 });
 
 describe('tool definitions', () => {
-  it('lists all 7 tools', () => {
+  it('lists all 8 tools', () => {
     const res = handleMcpRequest({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
     expect(res?.result).toEqual({ tools: MCP_TOOLS });
     expect(MCP_TOOLS.map((t) => t.name)).toEqual([
@@ -145,6 +145,7 @@ describe('tool definitions', () => {
       'estimate_video_bitrate',
       'convert_subtitles',
       'estimate_tempo',
+      'calculate_timecode',
     ]);
   });
 
@@ -363,6 +364,45 @@ describe('estimate_tempo', () => {
     expect(fails('estimate_tempo', {})).toMatch(/Pass timestampsMs/);
     expect(fails('estimate_tempo', { timestampsMs: [1000] })).toMatch(/at least two taps/);
     expect(fails('estimate_tempo', { bpm: 500 })).toMatch(/between 20 and 400/);
+  });
+});
+
+describe('calculate_timecode', () => {
+  it('counts drop-frame exactly: an hour of 29.97 is 107892 frames', () => {
+    expect(ok('calculate_timecode', { frameRate: '29.97', timecode: '01:00:00;00', dropFrame: true })).toMatchObject({
+      frames: 107892,
+      timecode: '01:00:00;00',
+      nonDropTimecode: '00:59:56:12',
+    });
+    expect(ok('calculate_timecode', { frameRate: '59.94', frames: 3600 })).toMatchObject({ dropFrameTimecode: '00:01:00;04' });
+  });
+
+  it('reads back every drop-frame label it writes', () => {
+    for (const frames of [0, 1799, 1800, 17981, 17982, 107891, 107892, 215784]) {
+      const { dropFrameTimecode } = ok('calculate_timecode', { frameRate: '29.97', frames });
+      expect(ok('calculate_timecode', { frameRate: '29.97', timecode: dropFrameTimecode, dropFrame: true }).frames).toBe(frames);
+    }
+  });
+
+  it('takes an in point from an out point, and converts seconds', () => {
+    expect(ok('calculate_timecode', { frameRate: '25', timecode: '00:01:10:05', subtract: '00:00:58:20' })).toMatchObject({
+      timecode: '00:00:11:10',
+      frames: 285,
+      seconds: 11.4,
+      dropFrameTimecode: null,
+    });
+    expect(ok('calculate_timecode', { frameRate: '25', frames: 1, subtract: '00:00:01:00' })).toMatchObject({ timecode: '-00:00:00:24', frames: -24, seconds: -0.96 });
+    expect(ok('calculate_timecode', { frameRate: '24', seconds: 10 })).toMatchObject({ frames: 240, timecode: '00:00:10:00' });
+  });
+
+  it('says what is wrong with a timecode that does not exist', () => {
+    expect(fails('calculate_timecode', { frameRate: '29.97', timecode: '00:01:00:00', dropFrame: true })).toMatch(/drop-frame counting skips/);
+    expect(fails('calculate_timecode', { frameRate: '25', timecode: '00:00:00:25' })).toMatch(/frames up to 24/);
+    expect(fails('calculate_timecode', { frameRate: '25', timecode: '00:61:00:00' })).toMatch(/minutes and seconds up to 59/);
+    expect(fails('calculate_timecode', { frameRate: '25', frames: 1, seconds: 1 })).toMatch(/exactly one/);
+    expect(fails('calculate_timecode', { frameRate: '25', frames: 1.5 })).toMatch(/whole number/);
+    expect(fails('calculate_timecode', { frameRate: '25', frames: 1, dropFrame: true })).toMatch(/29.97 and 59.94/);
+    expect(fails('calculate_timecode', { frameRate: 'constructor', frames: 1 })).toMatch(/must be one of/);
   });
 });
 
