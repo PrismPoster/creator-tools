@@ -303,6 +303,7 @@ Exposed MCP tools (all read-only, pure local calculations with an output schema)
 - `estimate_video_bitrate` — encoded file size (bytes, MiB, MB), the bitrate that fits a size cap, and bits-per-pixel density
 - `convert_subtitles` — convert between SRT, WebVTT and ASS/SSA with format detection and a timing shift
 - `estimate_tempo` — BPM from tap timestamps, or beat and bar lengths for a known BPM
+- `calculate_timecode` — convert between timecode, frames and seconds, and add or subtract timecodes, with true drop-frame counting at 29.97 and 59.94
 
 A bad call returns an MCP tool error (`isError: true`) whose message says how to fix it,
 for example the valid placement ids for an unknown one.
