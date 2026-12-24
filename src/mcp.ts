@@ -77,7 +77,7 @@ export interface JsonRpcResponse {
 export const MCP_SERVER_INFO = {
   name: '@prismposter/creator-tools',
   title: 'PrismPoster Creator Tools',
-  version: '1.0.0',
+  version: '1.1.0',
   homepage: 'https://www.prismposter.com/tools',
 } as const;
 
